@@ -45,7 +45,17 @@ overdue follow-up sort first; no row is pre-opened.
 
 ## Behaviour rules
 
-- **Limits.** Text fields cap at 200 characters (URL 2,000, notes 5,000); the error names the field and the limit.
+- **Instant, then honest.** A quick change (status, follow-up, accept, dismiss) shows at once and saves in
+  the background, one save at a time (`quickChange` in `JavaScript.html`). A failed save puts the job back and
+  offers "Try again". Every quick change offers Undo. The edit form, Add and Delete still wait for the save,
+  so typed text is never lost.
+- **Two menus, same sign.** A status pill or follow-up with small up/down arrows opens a menu. Without arrows it is only a label.
+- **Swipe is a shortcut, never the only way.** Right is yes, left is not now; the card shows the answer underneath
+  and turns solid once letting go will do it. A card with nothing to answer resists. The outer 20px is left to the phone's back swipe.
+- **Board.** Applied, Interviewing and Offer are full-height columns; Rejected, Ghosted and Withdrawn stack in the
+  fourth. Each scrolls on its own and the page never does. Dragging is mouse only; the arrows on each card do the same.
+- **Charts are doors.** Every bar opens the jobs behind it as a filter chip that can be removed.
+- **Limits.** Text fields cap at 2,000 characters (notes 10,000); the error names the field and the limit.
 - **Save waits for an edit.** Save stays disabled until a field changes.
 - **Never lose edits.** A form with unsaved changes is not redrawn by refresh or sync, and closing it,
   switching rows, or changing page asks "Discard your changes?" first.
@@ -59,7 +69,7 @@ overdue follow-up sort first; no row is pre-opened.
 
 Short and ease-out, nothing over 300ms, and only where it explains something: buttons shrink to 0.97 when
 pressed, menus grow from 0.95 out of their button, the phone sheet slides up once when it opens, toasts
-fade in. Row selection, tab changes and hover stay instant. Hover styles only apply where hovering exists (`hover: hover` and a fine pointer), so a tap on iPhone or iPad never leaves a button stuck. A press on a button inside a card does not also squash the card. After a suggestion is accepted, dismissed or undone, the job that moved gets a 1.4s soft highlight so the re-sort is explained. All of it is switched off by
+fade in. Cards and rows glide to their new place (280ms) when a change re-sorts them. Row selection, tab changes and hover stay instant. Hover styles only apply where hovering exists (`hover: hover` and a fine pointer), so a tap on iPhone or iPad never leaves a button stuck. A press on a button inside a card does not also squash the card. After a suggestion is accepted, dismissed or undone, the job that moved gets a 1.4s soft highlight so the re-sort is explained. All of it is switched off by
 `prefers-reduced-motion`.
 
 ## Before shipping a UI change

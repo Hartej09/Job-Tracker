@@ -649,6 +649,22 @@ function runGhostCheck_(now) {
   });
 }
 
+/**
+ * After a status change made at `since` is undone: reopen the "gone quiet" suggestion the
+ * check cleared because of that change (not one the person dismissed earlier). Lock held.
+ */
+function restoreGhost_(job, since) {
+  if (!SpreadsheetApp.getActiveSpreadsheet().getSheetByName(SHEET_SUGGESTIONS)) return;
+  const lastChange = {};
+  readHistory_().forEach(function (h) {
+    if (!lastChange[h.job_id] || h.changed_at > lastChange[h.job_id]) lastChange[h.job_id] = h.changed_at;
+  });
+  const key = 'ghost:' + job.id + ':' + lastActivity_(job, lastChange);
+  readSuggestions_().forEach(function (s) {
+    if (s.dedupe_key === key && s.state === 'dismissed' && s.resolved_at >= since) reopen_(s);
+  });
+}
+
 // ---------------------------------------------------------------------------
 // Background trigger
 // ---------------------------------------------------------------------------
@@ -757,16 +773,16 @@ function syncNow() {
   return result;
 }
 
-/** Accept a suggestion, optionally as a different status ("Accept as"). */
+/** Accept a suggestion, optionally as a different status ("Accept as"). Returns the job. */
 function acceptSuggestion(id, status) {
   return withLock_(function () {
     const s = findPendingSuggestion_(id);
     const newStatus = status || s.suggested_status;
     if (STATUSES.indexOf(newStatus) < 0) throw validationError_(['Unknown status ' + newStatus]);
     // Goes through the one status-change function, recording where it came from.
-    changeStatus_(s.job_id, newStatus, s.kind === 'email' ? 'email' : 'inactivity');
+    const job = changeStatus_(s.job_id, newStatus, s.kind === 'email' ? 'email' : 'inactivity');
     resolveSuggestion_(s, 'accepted');
-    return true;
+    return job;
   });
 }
 
@@ -797,11 +813,13 @@ function reopenSuggestion(id) {
  * Undo an accepted suggestion: put the job's previous status back, remove the
  * history row the accept wrote (so the job's quiet-days clock is untouched and a
  * "gone quiet" suggestion stays valid), and make the suggestion pending again.
- * Refuses if the job was changed again after the accept.
+ * Refuses if the job was changed again after the accept. Returns the job (true if
+ * the suggestion had only been dismissed).
  */
 function undoSuggestion(id) {
   return withLock_(function () {
     const s = findSuggestion_(id);
+    let restored = true;
     if (s.state === 'accepted') {
       const source = s.kind === 'email' ? 'email' : 'inactivity';
       const last = readHistory_().filter(function (h) { return h.job_id === s.job_id; })
@@ -812,9 +830,11 @@ function undoSuggestion(id) {
       job.updated_at = nextTimestamp_(job.updated_at);
       writeJobRow_(job);
       sheet_(SHEET_HISTORY).deleteRow(last._row);
+      restoreGhost_(job, last.changed_at);
+      restored = publicJob_(job);
     }
     if (s.state !== 'pending') reopen_(s);
-    return true;
+    return restored;
   });
 }
 

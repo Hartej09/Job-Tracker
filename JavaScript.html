@@ -18,6 +18,14 @@ const S = {
   animateOpen: null,  // job id whose edit sheet is opening right now (plays the slide-in once)
   stale: false,      // data changed while a form had unsaved edits; redraw when it closes
   afterDiscard: null, // what to do once the person confirms discarding edits
+  detailKey: '',     // what the open details panel was drawn from
+  mode: 'list',      // Jobs on wide screens: 'list' | 'board'
+  only: null,        // a filter that came from a chart: { kind: 'heard' | 'interviewed' | 'offered' | 'week', week, name }
+  hintSeen: false,   // the swipe hint was used or closed
+  drawn: null,       // the page currently on screen
+  dragging: false,   // a swipe or board drag is under way
+  refocus: null,     // menu button to focus again after a redraw
+  loadedAt: 0,
   selDismissed: false, // the panel was closed on purpose; don't auto-open it again
   pendingAdd: null, // form data waiting for "Add anyway"
   imp: null,        // CSV import in progress
@@ -70,6 +78,9 @@ const ICON = {
   refresh: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12a8 8 0 1 1-2.34-5.66M20 4v5h-5"/></svg>',
   sheet: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5h18v14H3zM3 10h18M9 10v9"/></svg>',
   chevR: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6l6 6-6 6"/></svg>',
+  pop: '<svg class="pop-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 10l4-4 4 4M8 14l4 4 4-4"/></svg>',
+  board: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h4v14H4zM10 5h4v9h-4zM16 5h4v11h-4z"/></svg>',
+  list: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/></svg>',
   ext: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 17L17 7M9 7h8v8"/></svg>',
   down: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12M7 10l5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>',
   up: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V3M7 8l5-5 5 5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>',
@@ -82,6 +93,11 @@ function statusPill(status, big) {
 /** The status a suggestion proposes, as an ordinary status pill; the soft box around it is what marks it as a proposal. */
 function ghostPill(status, big) {
   return statusPill(status, big);
+}
+
+/** The Monday of a date's week, as Code.gs counts weeks. */
+function mondayOf(iso) {
+  return addDays(iso, -((new Date(iso + 'T00:00:00Z').getUTCDay() + 6) % 7));
 }
 
 function daysBetween(fromIso, toIso) {
@@ -109,6 +125,15 @@ function call(name) {
   });
 }
 
+/** Like call(), without the progress bar: for saves whose result is already on screen. */
+function callQuiet(name) {
+  const args = Array.prototype.slice.call(arguments, 1);
+  return new Promise(function (resolve, reject) {
+    const runner = google.script.run.withSuccessHandler(resolve).withFailureHandler(reject);
+    runner[name].apply(runner, args);
+  });
+}
+
 function errorText(e) {
   return String(e && e.message ? e.message : e).replace(/^(Error|Exception):\s*/, '');
 }
@@ -116,12 +141,12 @@ function errorText(e) {
 let toastTimer = null;
 /** Errors stay until dismissed; confirmations fade on their own. */
 let toastAction = null;
-/** action = { label, run }: a confirmation with one follow-up button, e.g. Undo. */
+/** action = { label, run }: one follow-up button, e.g. Undo, or Try again on an error. */
 function toast(message, isError, action) {
   const t = $('#toast');
   $('#toast-text').textContent = message;
   $('#toast-close').hidden = !isError;
-  toastAction = !isError && action ? action.run : null;
+  toastAction = action ? action.run : null;
   const act = $('#toast-action');
   act.hidden = !toastAction;
   if (toastAction) act.textContent = action.label;
@@ -190,13 +215,60 @@ function saveFilter() {
 // Loading & navigation
 // ---------------------------------------------------------------------------
 
-async function reload() {
+const CACHE_KEY = 'jobTracker.cache.v1';
+let cacheTimer = null;
+
+/** Keep the last data in this browser, so the next open shows it at once while the fresh copy loads. */
+function saveCache() {
+  clearTimeout(cacheTimer);
+  cacheTimer = setTimeout(function () {
+    if (writes.pending) return; // the last save in the queue calls this again
+    try {
+      localStorage.setItem(CACHE_KEY, JSON.stringify(S.data));
+    } catch (e) {
+      try { localStorage.removeItem(CACHE_KEY); } catch (e2) { /* storage unavailable */ }
+    }
+  }, 300);
+}
+
+function openFromCache() {
   try {
-    S.data = await call('getAppData');
+    const data = JSON.parse(localStorage.getItem(CACHE_KEY));
+    if (!data || !data.jobs || !data.review) return;
+    data.today = localIso(new Date());
+    adopt(data);
   } catch (e) {
-    toast(errorText(e), true);
+    S.data = null;
+    S.drawn = null;
+    try { localStorage.removeItem(CACHE_KEY); } catch (e2) { /* storage unavailable */ }
+  }
+}
+
+/** Fetch everything again. quiet: no progress bar, and a failure is not worth interrupting for. */
+async function reload(quiet) {
+  let data;
+  try {
+    let seen;
+    do { // a save that overlapped the fetch makes it out of date: fetch again
+      await settle();
+      seen = writes.count;
+      data = await (quiet === true ? callQuiet : call)('getAppData');
+    } while (writes.count !== seen);
+  } catch (e) {
+    if (quiet !== true) toast(errorText(e), true);
     return;
   }
+  S.loadedAt = Date.now();
+  adopt(data);
+  saveCache();
+  if (!S.autoSynced && S.data.review.syncDue) {
+    S.autoSynced = true;
+    runSync(false);
+  }
+}
+
+function adopt(data) {
+  S.data = data;
   if (!S.filter) S.filter = loadSavedFilter() || new Set(S.data.statuses);
   const link = $('#sheet-link');
   link.href = S.data.sheetUrl;
@@ -204,16 +276,10 @@ async function reload() {
   const sideSheet = $('#side-sheet');
   sideSheet.href = S.data.sheetUrl;
   sideSheet.hidden = false;
-  setBadge('#jobs-count', S.data.jobs.length);
-  setBadge('#followup-badge', S.data.followUpIds.length);
-  setBadge('#review-badge', S.data.review.suggestions.length);
+  derive();
   renderSideFoot();
-  if (dirtyForm()) S.stale = true;
-  else { S.stale = false; render(false); }
-  if (!S.autoSynced && S.data.review.syncDue) {
-    S.autoSynced = true;
-    runSync(false);
-  }
+  if (uiBusy()) S.stale = true;
+  else { S.stale = false; redraw(); }
 }
 
 function setBadge(selector, count) {
@@ -256,12 +322,15 @@ async function runSync(manual) {
   await reload();
 }
 
-function go(view) {
-  if (guardDirty(function () { go(view); })) return;
+function go(view, only) {
+  if (guardDirty(function () { go(view, only); })) return;
+  closePop(true);
   if (view !== S.view) {
     S.sel = null;
     S.selDismissed = false;
-    if (toastAction) { toastAction = null; clearTimeout(toastTimer); $('#toast').className = ''; }
+    S.only = only || null;
+    writes.saved = false;
+    if (toastAction && !$('#toast').classList.contains('error')) { toastAction = null; clearTimeout(toastTimer); $('#toast').className = ''; }
   }
   S.view = view;
   render(true);
@@ -280,13 +349,656 @@ function markNav() {
 
 function render(navigated) {
   markNav();
+  document.body.classList.toggle('board-on', boardOn());
   if (!S.data) return;
+  S.drawn = S.view;
   if (S.view === 'jobs') renderJobs();
   else if (S.view === 'followups') renderFollowUps();
   else if (S.view === 'review') renderReview();
   else if (S.view === 'stats') renderStats();
   else if (navigated && S.view === 'add') renderAdd();
   else if (navigated && S.view === 'import') renderImport();
+}
+
+// ---------------------------------------------------------------------------
+// Instant changes: show it now, save in the background, put it back if the save fails
+// ---------------------------------------------------------------------------
+
+// Saves go out one at a time, in order, so two quick changes to one job never collide.
+const writes = {
+  tail: Promise.resolve(),
+  pending: 0,
+  count: 0,      // every save ever queued; a refresh that overlapped one is thrown away
+  saved: false,
+  waiting: {},   // job id -> saves not finished yet
+  sure: {},      // job id -> the last state the server confirmed, while saves are waiting
+  epoch: {},     // job id -> goes up when a save fails, which cancels that job's queued saves
+};
+const SKIPPED = {};
+
+function queueWrite(send) {
+  writes.pending += 1;
+  writes.count += 1;
+  showSaveState();
+  const result = writes.tail.then(send);
+  const done = function (ok) { writes.saved = ok; writes.pending -= 1; showSaveState(); };
+  writes.tail = result.then(function (r) { done(r !== SKIPPED); }, function () { done(false); });
+  return result;
+}
+
+async function settle() { while (writes.pending) await writes.tail; }
+
+function showSaveState() {
+  const html = writes.pending ? ' · Saving…' : writes.saved ? ' · ' + ICON.check + 'Saved' : '';
+  document.querySelectorAll('.save-state').forEach(function (el) { el.innerHTML = html; });
+}
+
+function clone(value) { return JSON.parse(JSON.stringify(value)); }
+
+function suggestionsFor(id) {
+  return S.data.review.suggestions.filter(function (s) { return s.job.id === id; });
+}
+
+function suggestionById(sid) {
+  return S.data.review.suggestions.filter(function (s) { return s.id === sid; })[0];
+}
+
+/** Everything on screen that a quick change to this job can touch. */
+function snapshot(id) {
+  return clone({
+    job: jobById(id),
+    suggestions: suggestionsFor(id),
+    recent: (S.data.review.recent || []).filter(function (x) { return x.job.id === id; }),
+  });
+}
+
+function restore(id, snap) {
+  const r = S.data.review;
+  const old = clone(snap);
+  const newest = function (key) {
+    return function (a, b) { return key(a) < key(b) ? 1 : key(a) > key(b) ? -1 : b.id - a.id; };
+  };
+  S.data.jobs = S.data.jobs.map(function (j) { return j.id === id ? old.job : j; });
+  r.suggestions = r.suggestions.filter(function (s) { return s.job.id !== id; }).concat(old.suggestions)
+    .sort(newest(function (s) { return s.email_date || s.created_at || ''; }));
+  r.recent = (r.recent || []).filter(function (x) { return x.job.id !== id; }).concat(old.recent)
+    .sort(newest(function (x) { return x.resolved_at; }));
+}
+
+/** The same follow-on effects the server applies to a status change. */
+function putStatus(job, status) {
+  const r = S.data.review;
+  job.status = status;
+  if (status === 'Interviewing' || status === 'Offer') job.interviewed = job.heard = true;
+  if (status === 'Offer') job.offered = true;
+  if (status === 'Rejected') job.heard = true;
+  r.suggestions = r.suggestions.filter(function (s) { return s.job.id !== job.id || s.kind !== 'inactivity'; });
+  r.suggestions.forEach(function (s) { if (s.job.id === job.id) s.job.status = status; });
+  r.recent = (r.recent || []).filter(function (x) { return x.job.id !== job.id || x.state !== 'accepted'; });
+}
+
+function takeSuggestion(s, state) {
+  const r = S.data.review;
+  r.suggestions = r.suggestions.filter(function (x) { return x.id !== s.id; });
+  r.recent = [{
+    id: s.id, state: state, kind: s.kind, suggested_status: s.suggested_status, resolved_at: new Date().toISOString(),
+    job: { id: s.job.id, company: s.job.company, role: s.job.role },
+  }].concat(r.recent || []).slice(0, 8);
+}
+
+/**
+ * o.change(job)    edits the local copy
+ * o.send(version)  saves it; returns a promise of the saved job (or true)
+ * o.undo(version)  reverses it on the server, if it can be undone
+ * o.msg, o.undoMsg what the toast says; o.swipe / o.from: where the card was let go
+ */
+function quickChange(id, o) {
+  const form = dirtyForm();
+  if (form && Number(form.closest('.card').dataset.id) === id &&
+      guardDirty(function () { quickChange(id, o); })) return;
+  if (!jobById(id)) return toast('That job no longer exists.', true);
+  const before = snapshot(id);
+  if (!writes.waiting[id]) writes.sure[id] = before;
+  writes.waiting[id] = (writes.waiting[id] || 0) + 1;
+  const epoch = writes.epoch[id] || 0;
+  o.change(jobById(id));
+  const after = snapshot(id);
+  redraw({ flash: id, swipe: o.swipe, from: o.from });
+  toast(o.msg, false, o.undo && {
+    label: 'Undo',
+    run: function () {
+      quickChange(id, {
+        msg: o.undoMsg || before.job.company + ' is back the way it was',
+        change: function () { restore(id, before); },
+        send: o.undo,
+      });
+    },
+  });
+
+  queueWrite(async function () {
+    try {
+      if ((writes.epoch[id] || 0) !== epoch) return SKIPPED; // an earlier change to this job failed
+      const version = writes.sure[id].job.updated_at;
+      const result = await o.send(version);
+      const savedJob = result && result.id === id ? result : null;
+      if (savedJob) Object.assign(after.job, savedJob);
+      else after.job.updated_at = version;
+      writes.sure[id] = after;
+      const shown = jobById(id);
+      if (shown) {
+        if (savedJob && writes.waiting[id] === 1) Object.assign(shown, savedJob);
+        shown.updated_at = after.job.updated_at;
+        document.querySelectorAll('.card[data-id="' + id + '"] .edit-form').forEach(function (f) { f.dataset.updated = shown.updated_at; });
+      }
+      saveCache();
+      return result;
+    } catch (e) {
+      writes.epoch[id] = epoch + 1;
+      if (jobById(id)) restore(id, writes.sure[id]);
+      redraw({ flash: id });
+      const message = errorText(e);
+      if (message.indexOf('CONFLICT: ') === 0) toast(message.slice(10) + ' — showing the latest version.', true);
+      else {
+        toast('Couldn’t save ' + before.job.company + '. It’s back the way it was.', true, {
+          label: 'Try again',
+          run: function () { quickChange(id, Object.assign({}, o, { swipe: null, from: null })); },
+        });
+      }
+      reload(true);
+      throw e;
+    } finally {
+      writes.waiting[id] -= 1;
+      if (!writes.waiting[id]) delete writes.sure[id];
+    }
+  }).catch(function () { /* already shown */ });
+}
+
+/** Accept a suggestion, as the status it proposes or another one. */
+function acceptSuggestion(sid, status, how) {
+  const s = suggestionById(sid);
+  if (!s) return;
+  const to = status || s.suggested_status;
+  const company = s.job.company;
+  quickChange(s.job.id, Object.assign({
+    msg: company + ' is now ' + to + (to === 'Offer' ? '. Congratulations.' : ''),
+    undoMsg: company + ' is back to ' + s.job.status + '. The suggestion is waiting again.',
+    change: function (job) { putStatus(job, to); takeSuggestion(s, 'accepted'); },
+    send: function () { return callQuiet('acceptSuggestion', sid, to); },
+    undo: function () { return callQuiet('undoSuggestion', sid); },
+  }, how));
+}
+
+function dismissSuggestion(sid, how) {
+  const s = suggestionById(sid);
+  if (!s) return;
+  quickChange(s.job.id, Object.assign({
+    msg: 'Dismissed for ' + s.job.company,
+    undoMsg: 'The suggestion is back.',
+    change: function () { takeSuggestion(s, 'dismissed'); },
+    send: function () { return callQuiet('dismissSuggestion', sid); },
+    undo: function () { return callQuiet('reopenSuggestion', sid); },
+  }, how));
+}
+
+/** Pick a status from a menu or drop a card on one. It answers a waiting email suggestion too, like "Accept as". */
+function chooseStatus(id, to, how) {
+  const job = jobById(id);
+  if (!job || job.status === to) return;
+  const s = suggestionsFor(id)[0];
+  if (s && (s.kind === 'email' || s.suggested_status === to)) return acceptSuggestion(s.id, to, how);
+  const was = job.status;
+  quickChange(id, Object.assign({
+    msg: job.company + ' is now ' + to + (to === 'Offer' ? '. Congratulations.' : ''),
+    undoMsg: job.company + ' is back to ' + was,
+    change: function (j) { putStatus(j, to); },
+    send: function (version) { return callQuiet('updateJob', id, { status: to }, version); },
+    undo: function (version) { return callQuiet('undoJobUpdate', id, { status: was }, version); },
+  }, how));
+}
+
+function setFollowUp(id, date, message, how) {
+  const job = jobById(id);
+  if (!job || (job.follow_up || '') === (date || '')) return;
+  const was = job.follow_up || '';
+  quickChange(id, Object.assign({
+    msg: message || (date ? 'Follow up with ' + job.company + ' on ' + shortDate(date) : 'Follow-up cleared for ' + job.company),
+    change: function (j) { j.follow_up = date || null; },
+    send: function (version) { return callQuiet('updateJob', id, { follow_up: date || '' }, version); },
+    undo: function (version) { return callQuiet('undoJobUpdate', id, { follow_up: was }, version); },
+  }, how));
+}
+
+// ---------------------------------------------------------------------------
+// Redrawing: cards glide to their new place, so a re-sort never loses you
+// ---------------------------------------------------------------------------
+
+const CALM = window.matchMedia('(prefers-reduced-motion: reduce)');
+const EASE = 'cubic-bezier(.2,.8,.2,1)';
+
+/** Counts, due list and badges, worked out here so they change the moment a job does. */
+function derive() {
+  const d = S.data;
+  d.followUpIds = d.jobs.filter(isOverdue).map(function (j) { return j.id; });
+  d.statuses.forEach(function (s) { d.counts[s] = 0; });
+  d.jobs.forEach(function (j) { if (j.status in d.counts) d.counts[j.status] += 1; });
+  setBadge('#jobs-count', d.jobs.length);
+  setBadge('#followup-badge', d.followUpIds.length);
+  setBadge('#review-badge', d.review.suggestions.length);
+}
+
+/** Someone is mid-edit, mid-menu or mid-drag: don't pull the page out from under them. */
+function uiBusy() { return !!(dirtyForm() || pop || S.dragging); }
+
+function catchUp() {
+  if (S.stale && !uiBusy()) { S.stale = false; redraw(); }
+}
+
+/** o.flash: job that changed. o.swipe {key, dx} / o.from {id, rect}: where the finger or mouse let go of it. */
+function redraw(o) {
+  o = o || {};
+  derive();
+  const view = $('#view');
+  const column = function (el) { const c = el.closest('.colm'); return c ? c.dataset.col : ''; };
+  const first = new Map();
+  const columns = new Map();
+  view.querySelectorAll('[data-flip]').forEach(function (el) {
+    first.set(el.dataset.flip, el.getBoundingClientRect());
+    columns.set(el.dataset.flip, column(el));
+  });
+  if (o.from) first.set(String(o.from.id), o.from.rect);
+  const chipsLeft = $('#chips') ? $('#chips').scrollLeft : 0;
+
+  S.flashJob = o.flash || null;
+  if (S.drawn !== S.view) render(true);
+  else if (S.view === 'jobs' && $('#job-list')) { renderJobsHead(); renderJobList(); }
+  else if (S.view === 'followups' && $('#job-list') && dueJobs().length) { $('#fu-count').textContent = followUpSummary(); renderJobList(); }
+  else render(false);
+  S.flashJob = null;
+  if ($('#chips')) $('#chips').scrollLeft = chipsLeft;
+  if (S.refocus) {
+    const again = view.querySelector('[data-pop="' + S.refocus.kind + '"][data-job="' + S.refocus.id + '"]');
+    S.refocus = null;
+    if (again) again.focus({ preventScroll: true });
+  }
+
+  // On the board, scroll the column to show where the card landed.
+  const landed = o.flash && view.querySelector('.bc[data-flip="' + o.flash + '"]');
+  if (landed) {
+    const list = landed.closest('.cl');
+    const a = landed.getBoundingClientRect();
+    const b = list.getBoundingClientRect();
+    if (a.top < b.top) list.scrollTop -= b.top - a.top;
+    else if (a.bottom > b.bottom - 6) list.scrollTop += a.bottom - b.bottom + 6;
+  }
+  if (CALM.matches || !(o.flash || o.from)) return; // a background refresh just lands; only your own change glides
+  const tall = window.innerHeight;
+  view.querySelectorAll('[data-flip]').forEach(function (el) {
+    const key = el.dataset.flip;
+    const was = first.get(key);
+    if (!was) return;
+    const now = el.getBoundingClientRect();
+    const dx = was.left - now.left;
+    const dy = was.top - now.top;
+    if (Math.abs(dx) + Math.abs(dy) < 1) return;
+    if ((was.bottom < 0 || was.top > tall) && (now.bottom < 0 || now.top > tall)) return;
+    const frames = [{ transform: 'translate(' + dx + 'px,' + dy + 'px)' }, { transform: 'none' }];
+    // A board card changing column flies above the columns, which would otherwise cut it off.
+    if (el.classList.contains('bc') && (columns.get(key) !== column(el) || (o.from && String(o.from.id) === key))) {
+      const copy = el.cloneNode(true);
+      copy.removeAttribute('data-flip');
+      copy.className = 'bc fly';
+      copy.style.cssText = 'left:' + now.left + 'px;top:' + now.top + 'px;width:' + now.width + 'px';
+      copy.setAttribute('aria-hidden', 'true');
+      document.body.appendChild(copy);
+      el.style.visibility = 'hidden';
+      const fly = copy.animate(frames, { duration: 280, easing: EASE });
+      fly.onfinish = fly.oncancel = function () { copy.remove(); el.style.visibility = ''; };
+      return;
+    }
+    if (o.flash && key === String(o.flash)) el.style.zIndex = 3;
+    el.animate(frames, { duration: 280, easing: EASE }).onfinish = function () { el.style.zIndex = ''; };
+  });
+  if (o.swipe) {
+    const el = view.querySelector('.sw[data-flip="' + o.swipe.key + '"] .card');
+    if (el) el.animate([{ transform: 'translateX(' + o.swipe.dx + 'px)' }, { transform: 'none' }], { duration: 260, easing: EASE });
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Quick menus: change a status or follow-up without opening the job
+// ---------------------------------------------------------------------------
+
+let pop = null; // { el, button, kind, id }
+
+function openPop(button) {
+  const again = pop && pop.button === button;
+  closePop();
+  if (again) return;
+  const kind = button.dataset.pop;
+  const job = jobById(button.dataset.job);
+  if (!job) return;
+  const el = document.createElement('div');
+  el.className = 'qmenu';
+  el.setAttribute('role', 'menu');
+  el.setAttribute('aria-label', (kind === 'status' ? 'Change status of ' : 'Change follow-up for ') + job.company);
+  el.innerHTML = kind === 'status'
+    ? S.data.statuses.map(function (s) {
+      return '<button type="button" role="menuitemradio" aria-checked="' + (s === job.status) + '" class="mi" data-pick-status="' + esc(s) + '">' +
+        '<span class="dot" style="background:var(--s-' + esc(s.toLowerCase()) + ')"></span>' + esc(s) + (s === job.status ? ICON.check : '') + '</button>';
+    }).join('')
+    : '<div class="cap">Follow up with ' + esc(job.company) + '</div>' +
+      [[3, 'In 3 days'], [7, 'In 1 week'], [14, 'In 2 weeks']].map(function (x) {
+        const date = addDays(S.data.today, x[0]);
+        return '<button type="button" role="menuitem" class="mi" data-pick-date="' + date + '">' + x[1] + '<span class="r">' + esc(shortDate(date)) + '</span></button>';
+      }).join('') +
+      '<form class="qdate"><label for="qdate">Pick a date</label><div><input type="date" id="qdate" required min="' + S.data.today + '" value="' +
+      esc(job.follow_up && job.follow_up > S.data.today ? job.follow_up : '') + '"><button type="submit" class="btn btn-tint">Set</button></div></form>' +
+      (job.follow_up ? '<div class="sep"></div><button type="button" role="menuitem" class="mi" data-pick-date="">No follow-up</button>' : '');
+  document.body.appendChild(el);
+  pop = { el: el, button: button, kind: kind, id: job.id };
+  button.setAttribute('aria-expanded', 'true');
+  const b = button.getBoundingClientRect();
+  const w = el.offsetWidth;
+  const h = el.offsetHeight;
+  let top = b.bottom + 8;
+  let up = false;
+  if (top + h > window.innerHeight - 10 && b.top - h - 8 > 10) { top = b.top - h - 8; up = true; }
+  top = Math.max(10, Math.min(top, window.innerHeight - h - 10));
+  const alignRight = kind === 'status' && !button.closest('table');
+  const left = Math.max(10, Math.min(alignRight ? b.right - w : b.left, window.innerWidth - w - 10));
+  el.style.cssText = 'top:' + top + 'px;left:' + left + 'px;transform-origin:' + (b.left - left + b.width / 2) + 'px ' + (up ? '100%' : '0');
+  (el.querySelector('[aria-checked="true"]') || el.querySelector('button')).focus({ preventScroll: true });
+
+  function choose(run) {
+    const id = pop.id;
+    S.refocus = { kind: pop.kind, id: id };
+    closePop(true);
+    run(id);
+    S.refocus = null;
+    catchUp();
+  }
+  el.addEventListener('click', function (e) {
+    const status = e.target.closest('[data-pick-status]');
+    const date = e.target.closest('[data-pick-date]');
+    if (status) choose(function (id) { chooseStatus(id, status.dataset.pickStatus); });
+    else if (date) choose(function (id) { setFollowUp(id, date.dataset.pickDate); });
+  });
+  el.addEventListener('submit', function (e) {
+    e.preventDefault();
+    const value = el.querySelector('input').value;
+    if (value) choose(function (id) { setFollowUp(id, value); });
+  });
+}
+
+function closePop(quiet) {
+  if (!pop) return;
+  const p = pop;
+  pop = null;
+  const hadFocus = p.el.contains(document.activeElement);
+  p.el.remove();
+  p.button.removeAttribute('aria-expanded');
+  if (quiet) return;
+  if (hadFocus && p.button.isConnected) p.button.focus({ preventScroll: true });
+  catchUp();
+}
+
+/** The phone's own date picker can nudge or resize the page; that must not close the menu under it. */
+function pickingDate() {
+  return !!(document.activeElement && document.activeElement.closest('.qdate'));
+}
+document.addEventListener('pointerdown', function (e) {
+  if (pop && !pop.el.contains(e.target) && !pop.button.contains(e.target)) closePop();
+}, true);
+document.addEventListener('scroll', function () { if (pop && !pickingDate()) closePop(); }, true);
+window.addEventListener('resize', function () { if (pop && !pickingDate()) closePop(); });
+document.addEventListener('keydown', function (e) {
+  if (!pop) return;
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closePop(); return; }
+  if (e.key === 'Tab' && pop.kind === 'status') { closePop(); return; }
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && e.target.id !== 'qdate') {
+    e.preventDefault();
+    const items = Array.from(pop.el.querySelectorAll('button'));
+    const i = items.indexOf(document.activeElement);
+    items[(i + (e.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length].focus();
+  }
+}, true);
+
+function statusButton(job) {
+  return '<button type="button" class="status st-btn ' + esc(job.status) + '" data-pop="status" data-job="' + job.id + '" aria-haspopup="menu" aria-label="' +
+    esc(job.company) + ' status: ' + esc(job.status) + '. Change">' + esc(job.status) + ICON.pop + '</button>';
+}
+
+/** The follow-up as a small menu button. `short` leaves out "Follow up" where a column heading already says it. */
+function followButton(job, short) {
+  if (!job.follow_up && CLOSING_STATUSES.indexOf(job.status) >= 0) return '';
+  const due = isOverdue(job);
+  const days = due ? daysBetween(job.follow_up, S.data.today) : 0;
+  let text = 'Add follow-up';
+  if (job.follow_up) {
+    text = due ? (days ? days + 'd late' : 'today') : shortDate(job.follow_up);
+    if (!short) text = 'Follow up ' + text;
+    else if (due) text = days ? shortDate(job.follow_up) + ' · ' + text : 'Today';
+  }
+  return '<button type="button" class="fu' + (due ? ' late' : job.follow_up ? '' : ' none') + '" data-pop="follow" data-job="' + job.id +
+    '" aria-haspopup="menu" aria-label="' + esc(job.company) + ': ' + esc(text) + '. Change">' + esc(text) + ICON.pop + '</button>';
+}
+
+// ---------------------------------------------------------------------------
+// Swipe (phone cards): right is yes, left is not now. The buttons do the same.
+// ---------------------------------------------------------------------------
+
+/** What a card is asking, and what each direction does about it; null when there is nothing to answer. */
+function askJob(job) {
+  const s = suggestionsFor(job.id)[0];
+  if (s) return askSuggestion(s);
+  if (!isOverdue(job)) return null;
+  return {
+    yes: ['Followed up', function (how) { setFollowUp(job.id, '', 'Followed up with ' + job.company, how); }],
+    no: ['+1 week', function (how) { setFollowUp(job.id, addDays(S.data.today, 7), '', how); }],
+  };
+}
+
+function askSuggestion(s) {
+  return {
+    yes: ['Mark ' + s.suggested_status, function (how) { acceptSuggestion(s.id, null, how); }],
+    no: ['Dismiss', function (how) { dismissSuggestion(s.id, how); }],
+  };
+}
+
+/** Wraps a card with the two answers that show from under it as it slides. */
+function swipeRow(key, attrs, ask, html) {
+  return '<div class="sw" data-flip="' + key + '" ' + attrs + '>' + (ask
+    ? '<div class="under u-yes" aria-hidden="true">' + ICON.check + esc(ask.yes[0]) + '</div>' +
+      '<div class="under u-no" aria-hidden="true">' + esc(ask.no[0]) + (ask.no[0] === 'Dismiss' ? ICON.close : ICON.arrow) + '</div>' : '') +
+    html + '</div>';
+}
+
+function swipeHint(anyAsk) {
+  if (!anyAsk || WIDE.matches || S.hintSeen) return '';
+  return '<div class="hint"><span>Swipe right for yes, left for not now</span><button type="button" data-hint>Got it</button></div>';
+}
+
+function hideHint() {
+  S.hintSeen = true;
+  try { localStorage.setItem('jobTracker.swipeHint', '1'); } catch (e) { /* ignore */ }
+  document.querySelectorAll('.hint').forEach(function (el) { el.remove(); });
+}
+
+/** A click that ends a swipe or a drag is not a tap. */
+let eatClick = false;
+function eatNextClick() {
+  eatClick = true;
+  setTimeout(function () { eatClick = false; }, 60);
+}
+document.addEventListener('click', function (e) {
+  if (!eatClick) return;
+  eatClick = false;
+  e.preventDefault();
+  e.stopPropagation();
+}, true);
+
+function swipeStart(e) {
+  const row = e.target.closest('.sw');
+  if (!row || e.button || !e.isPrimary || e.target.closest('.is-editing, select, input, summary')) return;
+  if (e.pointerType === 'mouse' && e.target.closest('button, a')) return;
+  if (e.pointerType === 'touch' && e.clientX < 20) return; // leave the edge to the phone's own back swipe
+  const s = row.dataset.sug ? suggestionById(Number(row.dataset.sug)) : null;
+  const job = row.dataset.swipeJob ? jobById(row.dataset.swipeJob) : null;
+  const ask = s ? askSuggestion(s) : job ? askJob(job) : null;
+  const el = row.querySelector('.card');
+  const width = row.offsetWidth;
+  const line = width * 0.36;
+  let on = false, dx = 0, lastX = e.clientX, lastT = e.timeStamp, speed = 0;
+
+  function move(m) {
+    if (m.pointerId !== e.pointerId) return;
+    const x = m.clientX - e.clientX;
+    const y = m.clientY - e.clientY;
+    if (!on) {
+      if (Math.abs(y) > 10 && Math.abs(y) > Math.abs(x)) return stop();
+      if (Math.abs(x) < 8) return;
+      on = true;
+      S.dragging = true;
+      try { row.setPointerCapture(m.pointerId); } catch (err) { /* the swipe still works */ }
+      row.classList.add('drag');
+    }
+    speed = (m.clientX - lastX) / Math.max(1, m.timeStamp - lastT);
+    lastX = m.clientX;
+    lastT = m.timeStamp;
+    dx = ask ? x : Math.sign(x) * Math.min(22, Math.abs(x) * 0.16); // nothing to answer: it resists
+    el.style.transform = 'translateX(' + dx + 'px)';
+    row.classList.toggle('go-yes', dx > 0);
+    row.classList.toggle('go-no', dx < 0);
+    row.classList.toggle('armed', !!ask && Math.abs(dx) > line);
+  }
+  function stop() {
+    row.removeEventListener('pointermove', move);
+    row.removeEventListener('pointerup', up);
+    row.removeEventListener('pointercancel', cancel);
+    S.dragging = false;
+  }
+  function back() {
+    const rest = function () { row.classList.remove('drag', 'go-yes', 'go-no', 'armed'); catchUp(); };
+    row.classList.remove('armed');
+    el.style.transform = '';
+    if (CALM.matches) return rest();
+    el.animate([{ transform: 'translateX(' + dx + 'px)' }, { transform: 'none' }], { duration: 240, easing: EASE });
+    setTimeout(rest, 240);
+  }
+  function cancel(m) {
+    if (m.pointerId !== e.pointerId) return;
+    stop();
+    if (on) back();
+  }
+  function up(m) {
+    if (m.pointerId !== e.pointerId) return;
+    stop();
+    if (!on) return;
+    eatNextClick();
+    const flick = Math.abs(speed) > 0.7 && Math.abs(dx) > 64 && Math.sign(speed) === Math.sign(dx);
+    if (!ask || !(Math.abs(dx) > line || flick)) return back();
+    const run = function (how) { hideHint(); (dx > 0 ? ask.yes : ask.no)[1](how); catchUp(); };
+    if (S.view === 'jobs' || CALM.matches) return run({ swipe: { key: row.dataset.flip, dx: dx } });
+    // On Follow-ups and Suggestions an answered card leaves the list, so it slides all the way out.
+    el.animate([{ transform: 'translateX(' + dx + 'px)' }, { transform: 'translateX(' + Math.sign(dx) * width * 1.05 + 'px)' }],
+      { duration: 150, easing: 'ease-out', fill: 'forwards' });
+    setTimeout(run, 150);
+  }
+  row.addEventListener('pointermove', move);
+  row.addEventListener('pointerup', up);
+  row.addEventListener('pointercancel', cancel);
+}
+
+// ---------------------------------------------------------------------------
+// Board (wide screens): one column per status, each scrolling on its own
+// ---------------------------------------------------------------------------
+
+function boardOn() {
+  return S.view === 'jobs' && S.mode === 'board' && WIDE.matches && !!S.data && S.data.jobs.length > 0;
+}
+
+function board(jobs) {
+  const column = function (status) {
+    const list = jobs.filter(function (j) { return j.status === status; });
+    return '<section class="colm" data-col="' + esc(status) + '" aria-label="' + esc(status) + ', ' + plural(list.length, 'job') + '">' +
+      '<h3><span class="dot" style="background:var(--s-' + esc(status.toLowerCase()) + ')"></span>' + esc(status) + '<em>' + list.length + '</em></h3>' +
+      '<div class="cl">' + list.map(boardCard).join('') + '</div></section>';
+  };
+  const open = S.data.statuses.filter(function (s) { return CLOSING_STATUSES.indexOf(s) < 0; });
+  return '<div class="board-scroll"><div class="board">' + open.map(column).join('') +
+    '<div class="closed">' + CLOSING_STATUSES.map(column).join('') + '</div></div></div>';
+}
+
+function boardCard(job) {
+  const s = suggestionsFor(job.id)[0];
+  return '<article class="bc' + (S.sel === job.id ? ' sel' : '') + '" data-flip="' + job.id + '" data-id="' + job.id + '" tabindex="0" aria-label="' +
+    esc(job.company) + ', ' + esc(job.role) + '. Open details">' +
+    '<div class="bc-head"><div><div class="co">' + esc(job.company) + '</div><div class="ro">' + esc(job.role) + '</div></div>' +
+    '<button type="button" class="mv" data-pop="status" data-job="' + job.id + '" aria-haspopup="menu" aria-label="Move ' + esc(job.company) + ' to another status">' + ICON.pop + '</button></div>' +
+    (job.follow_up ? '<div class="bc-foot">' + followButton(job) + '</div>' : '') +
+    (s ? '<div class="suggest-pill"><span class="sp-text">' + suggestionText(s) + suggestionWhy(s) + '</span>' + suggestionButtons(s) + '</div>' : '') +
+    '</article>';
+}
+
+/** Drag a card to another column with the mouse. Touch and keyboard use the card's arrows menu. */
+function dragStart(e) {
+  const el = e.target.closest('.bc');
+  if (!el || e.button || e.pointerType === 'touch' || e.target.closest('button, a')) return;
+  const job = jobById(el.dataset.id);
+  const box = el.getBoundingClientRect();
+  let lifted = null, over = null;
+
+  function move(m) {
+    if (m.pointerId !== e.pointerId) return;
+    if (!lifted) {
+      if (Math.hypot(m.clientX - e.clientX, m.clientY - e.clientY) < 5) return;
+      S.dragging = true;
+      lifted = el.cloneNode(true);
+      lifted.removeAttribute('data-flip');
+      lifted.className = 'bc lift';
+      lifted.style.width = box.width + 'px';
+      document.body.appendChild(lifted);
+      el.classList.add('ghosted');
+    }
+    lifted.style.left = m.clientX - (e.clientX - box.left) + 'px';
+    lifted.style.top = m.clientY - (e.clientY - box.top) + 'px';
+    const under = document.elementFromPoint(m.clientX, m.clientY);
+    const column = under && under.closest('.colm');
+    const target = column && column.dataset.col !== job.status ? column : null;
+    if (target !== over) {
+      if (over) over.classList.remove('over');
+      if (target) target.classList.add('over');
+      over = target;
+    }
+  }
+  function stop(drop) {
+    window.removeEventListener('pointermove', move);
+    window.removeEventListener('pointerup', up);
+    window.removeEventListener('pointercancel', cancel);
+    document.removeEventListener('keydown', key, true);
+    S.dragging = false;
+    if (!lifted) return;
+    const from = { id: job.id, rect: lifted.getBoundingClientRect() };
+    lifted.remove();
+    el.classList.remove('ghosted');
+    if (over) over.classList.remove('over');
+    if (drop) eatNextClick();
+    if (drop && over) chooseStatus(job.id, over.dataset.col, { from: from });
+    else redraw({ from: from });
+    catchUp();
+  }
+  function up(m) { if (m.pointerId === e.pointerId) stop(true); }
+  function cancel(m) { if (m.pointerId === e.pointerId) stop(false); }
+  function key(k) {
+    if (k.key !== 'Escape') return;
+    k.preventDefault();
+    k.stopPropagation();
+    stop(false);
+  }
+  window.addEventListener('pointermove', move);
+  window.addEventListener('pointerup', up);
+  window.addEventListener('pointercancel', cancel);
+  document.addEventListener('keydown', key, true);
 }
 
 // ---------------------------------------------------------------------------
@@ -345,14 +1057,8 @@ function linkItems(job) {
 function card(job) {
   const bits = ['<span class="mono">' + esc(job.requisition_id) + '</span>'];
   if (job.date_applied) bits.push('applied ' + shortDate(job.date_applied));
-  if (job.follow_up) {
-    let text = 'follow up ' + shortDate(job.follow_up);
-    if (isOverdue(job)) {
-      const days = daysBetween(job.follow_up, S.data.today);
-      text = '<span class="overdue">Follow up ' + (days ? days + 'd late' : 'today') + '</span>';
-    }
-    bits.push(text);
-  }
+  const followUp = followButton(job);
+  if (followUp) bits.push(followUp);
   if (job.location) bits.push(esc(job.location));
   if (job.salary_range) bits.push(esc(job.salary_range));
   const mode = S.open[job.id];
@@ -362,7 +1068,7 @@ function card(job) {
     '" data-id="' + job.id + '">' +
     '<div class="card-head"><div class="card-title">' + esc(job.company) +
     ' <span>— ' + esc(job.role) + '</span></div>' +
-    statusPill(job.status) + ICON.chevR.replace('<svg', '<svg class="card-chev"') + '</div>' +
+    statusButton(job) + '</div>' +
     (pending.length ? '<div class="suggest-pill"><span class="sp-text">' + suggestionText(pending[0]) + suggestionWhy(pending[0]) +
       (pending.length > 1 ? ' <button type="button" class="linklike" data-act="review">+' + (pending.length - 1) + ' more</button>' : '') + '</span>' +
       suggestionButtons(pending[0]) + '</div>' : '') +
@@ -498,6 +1204,7 @@ const HISTORY_SOURCE = {
 
 async function showHistory(id) {
   try {
+    await settle(); // a change on its way to the sheet belongs in the list
     const rows = await call('getHistory', id);
     const panel = $('.card[data-id="' + id + '"] .history-panel');
     if (!panel) return;
@@ -569,11 +1276,14 @@ async function onCardAction(button) {
   } else if (act === 'delete-yes') {
     const job = jobById(id);
     try {
-      await call('deleteJob', id);
+      await queueWrite(function () { return call('deleteJob', id); });
       delete S.open[id];
       if (S.sel === id) S.sel = null;
+      S.data.jobs = S.data.jobs.filter(function (j) { return j.id !== id; });
+      S.data.review.suggestions = S.data.review.suggestions.filter(function (s) { return s.job.id !== id; });
       toast('Deleted ' + job.company + ' — ' + job.role);
-      await reload();
+      redraw();
+      await reload(true);
     } catch (e) {
       handleError(e);
     }
@@ -593,12 +1303,18 @@ async function onEditSubmit(form) {
   const button = form.querySelector('button[type="submit"]');
   button.disabled = true;
   try {
-    await call('updateJob', id, changes, form.dataset.updated || job.updated_at);
+    const saved = await queueWrite(function () { return call('updateJob', id, changes, form.dataset.updated || job.updated_at); });
     // Saved: nothing is unsaved any more, so the refresh below may redraw this form and leaving it must not ask.
     form.dataset.dirty = '';
     delete S.open[id];
-    toast('Saved ' + (changes.company || job.company));
-    await reload();
+    const shown = jobById(id);
+    if (shown) {
+      if (shown.status !== saved.status) putStatus(shown, saved.status);
+      Object.assign(shown, saved);
+    }
+    toast('Saved ' + saved.company);
+    redraw({ flash: id });
+    await reload(true);
   } catch (e) {
     button.disabled = false;
     handleError(e);
@@ -611,8 +1327,9 @@ async function onEditSubmit(form) {
 
 function visibleJobs() {
   const q = S.search.trim().toLowerCase();
+  const everyStatus = boardOn(); // the board's columns are the status filter
   return S.data.jobs.filter(function (j) {
-    if (!S.filter.has(j.status)) return false;
+    if (!everyStatus && (!S.filter.has(j.status) || !passesOnly(j))) return false;
     if (!q) return true;
     return [j.company, j.role, j.requisition_id, j.notes].some(function (v) {
       return v && v.toLowerCase().indexOf(q) >= 0;
@@ -620,18 +1337,21 @@ function visibleJobs() {
   });
 }
 
+function passesOnly(job) {
+  if (!S.only) return true;
+  if (S.only.kind === 'week') return !!job.date_applied && mondayOf(job.date_applied) === S.only.week;
+  return !!job[S.only.kind];
+}
+
 function plural(n, word) { return n + ' ' + word + (n === 1 ? '' : 's'); }
 
 function renderJobs() {
-  const due = S.data.followUpIds.map(jobById).filter(Boolean);
-  const pending = S.data.review.suggestions.length;
-  const late = due.filter(function (j) { return j.follow_up < S.data.today; }).length;
-  const word = late === due.length ? 'overdue' : 'due';
-  const rv = S.data.review;
-  const synced = rv.gmailAvailable ? (rv.lastSyncAt ? 'Synced ' + timeAgo(rv.lastSyncAt) : 'Not synced yet') : '';
   $('#view').innerHTML =
-    '<div class="page-head"><div class="page-title"><h2>Jobs</h2><p class="muted small lede">' + esc(plural(S.data.jobs.length, 'job')) + (synced ? '<span class="narrow-only"> · ' + esc(synced) + '</span>' : '') + '</p></div>' +
+    '<div class="page-head"><div class="page-title"><h2>Jobs</h2><p class="muted small lede"><span id="jobs-lede"></span><span class="save-state"></span></p></div>' +
     '<div class="page-actions"><button type="button" class="icon-btn add-btn narrow-only" data-go="add" aria-label="Add job">' + ICON.plus + '</button>' +
+    '<span class="seg2 wide-only" role="group" aria-label="View">' +
+    '<button type="button" data-mode="list" aria-pressed="' + (S.mode === 'list') + '">' + ICON.list + 'List</button>' +
+    '<button type="button" data-mode="board" aria-pressed="' + (S.mode === 'board') + '">' + ICON.board + 'Board</button></span>' +
     '<button type="button" class="btn wide-only" data-m="export">' + ICON.down + 'Export view</button>' +
     '<div class="menu-wrap narrow-only"><button type="button" class="icon-btn" data-menu aria-label="Import or export" aria-haspopup="true" aria-expanded="false">' + ICON.swap + '</button>' +
     '<div class="menu" role="menu" hidden><button type="button" role="menuitem" data-m="import">' + ICON.up + 'Import CSV</button>' +
@@ -642,7 +1362,27 @@ function renderJobs() {
     '<div class="searchbox"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>' +
     '<input type="search" id="search" aria-label="Search jobs" aria-keyshortcuts="/" placeholder="Search company, role, req ID, notes" value="' + esc(S.search) + '"></div></div>' +
     '<div class="filters"><div class="chips" id="chips"></div></div>' +
-    '<div id="jobs-layout" class="jobs-layout"><div class="jobs-main">' +
+    '<div id="jobs-layout" class="jobs-layout"><div class="jobs-main"><div id="attention"></div>' +
+    '<div id="job-list"></div><p class="muted small" id="job-count"></p></div><div id="job-detail"></div></div>';
+  renderJobsHead();
+  renderJobList();
+  $('#search').addEventListener('input', function (e) {
+    S.search = e.target.value;
+    renderJobList();
+  });
+}
+
+/** The parts above the list that change when a job does: count, banners and status chips. */
+function renderJobsHead() {
+  const due = S.data.followUpIds.map(jobById).filter(Boolean);
+  const pending = S.data.review.suggestions.length;
+  const late = due.filter(function (j) { return j.follow_up < S.data.today; }).length;
+  const word = late === due.length ? 'overdue' : 'due';
+  const rv = S.data.review;
+  const synced = rv.gmailAvailable ? (rv.lastSyncAt ? 'Synced ' + timeAgo(rv.lastSyncAt) : 'Not synced yet') : '';
+  $('#jobs-lede').innerHTML = esc(plural(S.data.jobs.length, 'job')) + (synced ? '<span class="narrow-only"> · ' + esc(synced) + '</span>' : '');
+  showSaveState();
+  $('#attention').innerHTML =
     ((pending || due.length) ? '<div class="attention">' : '') +
     (pending ? '<button type="button" class="banner suggest" data-go="review">' + ICON.mail +
       '<span class="grow"><b>' + plural(pending, 'suggestion') + ' waiting</b></span>' +
@@ -650,22 +1390,17 @@ function renderJobs() {
     (due.length ? '<button type="button" class="banner" id="due-banner">' + ICON.clock +
       '<span class="grow"><b>' + plural(due.length, 'follow-up') + (due.length === 1 ? ' is ' : ' are ') + word + '</b></span>' +
       '<span class="go"><span class="wide-only">Show</span><span class="narrow-only">Show ›</span></span></button>' : '') +
-    ((pending || due.length) ? '</div>' : '') +
-    '<div id="job-list"></div><p class="muted small" id="job-count"></p></div><div id="job-detail"></div></div>';
+    ((pending || due.length) ? '</div>' : '');
   const banner = $('#due-banner');
   if (banner) banner.addEventListener('click', function () { go('followups'); });
   renderChips();
-  renderJobList();
-  $('#search').addEventListener('input', function (e) {
-    S.search = e.target.value;
-    renderJobList(true);
-  });
 }
 
 function renderChips() {
   const all = S.filter.size === S.data.statuses.length;
   $('#chips').innerHTML =
-    '<button type="button" class="chip" data-status="*" aria-pressed="' + all + '">All ' + S.data.jobs.length + '</button>' +
+    (S.only ? '<button type="button" class="chip" data-only aria-pressed="true" aria-label="Remove filter: ' + esc(S.only.name) + '">' + esc(S.only.name) + ICON.close + '</button>' : '') +
+    '<button type="button" class="chip" data-status="*" aria-pressed="' + (all && !S.only) + '">All ' + S.data.jobs.length + '</button>' +
     S.data.statuses.map(function (s) {
       return '<button type="button" class="chip" data-status="' + esc(s) + '" aria-pressed="' +
         (!all && S.filter.has(s)) + '">' + esc(s) + ' ' + S.data.counts[s] + '</button>';
@@ -676,6 +1411,7 @@ function renderChips() {
 
 function onChip(status) {
   const statuses = S.data.statuses;
+  S.only = null;
   const all = S.filter.size === statuses.length;
   if (status === '*') S.filter = new Set(statuses);
   else if (all) S.filter = new Set([status]);
@@ -686,7 +1422,7 @@ function onChip(status) {
   }
   saveFilter();
   renderChips();
-  renderJobList(true);
+  renderJobList();
 }
 
 function jobsTable(jobs, followUps) {
@@ -699,19 +1435,12 @@ function jobsTable(jobs, followUps) {
       return '<th scope="col"' + (cls ? ' class="' + cls + '"' : '') + '>' + h + '</th>';
     }).join('') + '</tr></thead><tbody>' + jobs.map(function (j) {
       const s = (pending[j.id] || [])[0];
-      let followUp = none;
-      if (j.follow_up) {
-        followUp = shortDate(j.follow_up);
-        if (isOverdue(j)) {
-          const days = daysBetween(j.follow_up, S.data.today);
-          followUp = '<span class="overdue">' + followUp + ' <small>· ' + (days ? days + 'd late' : 'today') + '</small></span>';
-        }
-      }
+      const followUp = followButton(j, true) || none;
       const hint = s ? '<div class="sug"><span class="sp-text">' + suggestionText(s) + suggestionWhy(s) + '</span>' + suggestionButtons(s) + '</div>' : '';
-      return '<tr data-id="' + j.id + '" tabindex="0"' + (S.sel === j.id ? ' class="sel" aria-current="true"' : '') + '>' +
+      return '<tr data-flip="' + j.id + '" data-id="' + j.id + '" tabindex="0"' + (S.sel === j.id ? ' class="sel" aria-current="true"' : '') + '>' +
         '<td><div class="co">' + esc(j.company) + '</div><div class="ro">' + esc(j.role) + '</div></td>' +
         '<td class="mono"><span class="clip">' + esc(j.requisition_id) + '</span></td>' +
-        '<td>' + statusPill(j.status) + hint + '</td>' +
+        '<td>' + statusButton(j) + hint + '</td>' +
         (followUps
           ? '<td>' + followUp + '</td><td class="col-opt"><span class="clip">' + (j.contact ? esc(j.contact) : none) + '</span></td></tr>'
           : '<td class="col-opt2">' + (j.date_applied ? shortDate(j.date_applied) : none) + '</td>' +
@@ -720,7 +1449,6 @@ function jobsTable(jobs, followUps) {
     }).join('') + '</tbody></table></div>';
 }
 
-/** keepDetail: leave an open details panel alone (typing in search must not wipe unsaved edits). */
 /** Jobs with a pending suggestion first, then overdue follow-ups, then the rest in their usual order. */
 function attentionFirst(jobs) {
   const withSuggestion = {};
@@ -731,8 +1459,12 @@ function attentionFirst(jobs) {
     .map(function (x) { return x.j; });
 }
 
-function renderJobList(keepDetail) {
+function renderJobList() {
   const followUps = S.view === 'followups';
+  document.body.classList.toggle('board-on', boardOn());
+  const scrolled = {};
+  document.querySelectorAll('.colm').forEach(function (c) { scrolled[c.dataset.col] = c.querySelector('.cl').scrollTop; });
+  const sideways = $('.board-scroll') ? $('.board-scroll').scrollLeft : 0;
   const jobs = followUps ? dueJobs() : attentionFirst(visibleJobs());
   const wide = WIDE.matches;
   if (!followUps) {
@@ -745,12 +1477,21 @@ function renderJobList(keepDetail) {
       : '<div class="empty"><b>No jobs yet</b><br>Add your first application, or import a spreadsheet.<div class="row">' +
         '<button type="button" class="btn btn-primary" data-go="add">Add job</button>' +
         '<button type="button" class="btn" data-go="import">Import CSV</button></div></div>')
-    : wide ? jobsTable(jobs, followUps) : jobs.map(card).join('');
+    : boardOn() ? board(jobs)
+    : wide ? jobsTable(jobs, followUps)
+    : swipeHint(jobs.some(askJob)) + jobs.map(function (j) {
+      return swipeRow(j.id, 'data-swipe-job="' + j.id + '"', askJob(j), card(j));
+    }).join('');
+  document.querySelectorAll('.colm').forEach(function (c) { c.querySelector('.cl').scrollTop = scrolled[c.dataset.col] || 0; });
+  if ($('.board-scroll')) $('.board-scroll').scrollLeft = sideways;
   // On Follow-ups, a job drops out of the list (and its panel closes) once its date moves past today.
   const selected = wide && S.sel && (!followUps || jobs.some(function (j) { return j.id === S.sel; })) ? jobById(S.sel) : null;
   if (S.sel && !selected && wide) S.sel = null;
   const shown = $('#job-detail .detail');
-  if (!(keepDetail && selected && shown && shown.dataset.id === String(selected.id))) {
+  // Leave an open panel alone unless its job changed, so unsaved edits and loaded history stay put.
+  const key = selected ? JSON.stringify([Object.assign({}, selected, { updated_at: 0 }), suggestionsFor(selected.id)]) : '';
+  if (!(selected && shown && shown.dataset.id === String(selected.id) && (shown.querySelector('[data-dirty="1"]') || S.detailKey === key))) {
+    S.detailKey = key;
     $('#job-detail').innerHTML = selected ? detailPanel(selected) : '';
     if (selected) showHistory(selected.id);
   }
@@ -788,6 +1529,17 @@ function downloadCsv(filename, csv) {
 // Follow-ups & stats
 // ---------------------------------------------------------------------------
 
+function followUpSummary() {
+  const due = dueJobs();
+  const late = due.filter(function (j) { return j.follow_up < S.data.today; }).length;
+  return !due.length ? 'You\'re all caught up' : [
+    plural(due.length, 'job') + ' to follow up',
+    late ? late + ' overdue' : '',
+    due.length - late ? (due.length - late) + ' due today' : '',
+    'oldest first',
+  ].filter(Boolean).join(' · ');
+}
+
 /** Jobs whose follow-up is due, oldest first. */
 function dueJobs() {
   return S.data.followUpIds.map(jobById).filter(Boolean)
@@ -796,40 +1548,34 @@ function dueJobs() {
 
 function renderFollowUps() {
   const due = dueJobs();
-  const late = due.filter(function (j) { return j.follow_up < S.data.today; }).length;
-  const summary = !due.length ? 'You\'re all caught up' : [
-    plural(due.length, 'job') + ' to follow up',
-    late ? late + ' overdue' : '',
-    due.length - late ? (due.length - late) + ' due today' : '',
-  ].filter(Boolean).join(' · ');
-  $('#view').innerHTML = '<h2>Follow-ups</h2><p class="muted small lede">' + esc(summary) + ' · oldest first</p>' +
+  $('#view').innerHTML = '<h2>Follow-ups</h2><p class="muted small lede"><span id="fu-count">' + esc(followUpSummary()) + '</span><span class="save-state"></span></p>' +
     (due.length
       ? '<p class="muted small lede">A follow-up is due when its date is today or earlier and the job isn\'t Rejected, Withdrawn or an Offer. ' +
         'Pick a new date once you\'ve followed up.</p><div id="jobs-layout" class="jobs-layout"><div class="jobs-main"><div id="job-list"></div></div><div id="job-detail"></div></div>'
       : '<div class="empty"><b>Nothing due.</b><br>Jobs with a follow-up date of today or earlier show up here.<br><br>' +
         '<button type="button" class="btn" data-go="jobs">See all jobs</button></div>');
+  showSaveState();
   if (due.length) renderJobList();
 }
 
 function bars(rows) {
   const max = Math.max.apply(null, rows.map(function (r) { return r.value; }).concat([1]));
   return '<div class="bars">' + rows.map(function (r) {
-    return '<div class="bar-row" title="' + esc(r.label) + ': ' + r.value + '"><span>' + esc(r.label) + '</span>' +
-      '<div class="bar-track"><div class="bar-fill" style="width:' + (100 * r.value / max) + '%' +
-      (r.color ? ';background:' + r.color : '') + '"></div></div>' +
-      '<span class="n">' + r.value + '</span></div>';
+    return '<button type="button" class="bar-row" data-see="' + esc(r.see) + '" aria-label="' + esc(r.label) + ': ' + plural(r.value, 'job') + '. Show them">' +
+      '<span class="nm">' + esc(r.label) + '</span>' +
+      '<span class="bar-track"><span class="bar-fill" style="width:' + (100 * r.value / max) + '%' +
+      (r.color ? ';background:' + r.color : '') + '"></span></span>' +
+      '<span class="n">' + r.value + (r.of ? ' <small>' + pct(r.value, r.of) + '</small>' : '') + '</span>' + ICON.chevR + '</button>';
   }).join('') + '</div>';
 }
 
 /** Vertical columns for the most recent weeks, with the count above each. */
 function weekChart(weeks) {
   const max = Math.max.apply(null, weeks.map(function (w) { return w.count; }).concat([1]));
-  const label = weeks.map(function (w) { return 'week of ' + shortDate(w.week) + ': ' + w.count; }).join('; ');
-  return '<div class="cols" role="img" aria-label="Applications per week. ' + esc(label) + '">' + weeks.map(function (w) {
-    return '<div class="col" title="Week of ' + esc(shortDate(w.week)) + ': ' + w.count + '"><span class="v">' + w.count +
-      '</span><div class="b" style="height:' + Math.round(130 * w.count / max) + 'px"></div></div>';
-  }).join('') + '</div><div class="axis" aria-hidden="true">' + weeks.map(function (w) {
-    return '<span>' + esc(shortDate(w.week)) + '</span>';
+  return '<div class="cols">' + weeks.map(function (w) {
+    return '<button type="button" class="col" data-see="week:' + w.week + '" aria-label="Week of ' + esc(shortDate(w.week)) + ': ' + plural(w.count, 'job') + '. Show them">' +
+      '<span class="v">' + w.count + '</span><span class="b" style="height:' + Math.round(130 * w.count / max) + 'px"></span>' +
+      '<span class="x">' + esc(shortDate(w.week)) + '</span></button>';
   }).join('') + '</div>';
 }
 
@@ -842,26 +1588,22 @@ function renderStats() {
     $('#view').innerHTML = '<h2>Stats</h2><div class="empty">No jobs yet.</div>';
     return;
   }
-  const dated = S.data.jobs.filter(function (j) { return j.date_applied; }).length;
-  const heard = counts.Interviewing + counts.Offer + counts.Rejected;
-  const interviews = counts.Interviewing + counts.Offer;
-  const kpis = [
-    [total, 'Jobs tracked', dated + ' with a date applied'],
-    [counts.Applied + counts.Interviewing, 'Still active', 'Applied or Interviewing'],
-    [pct(heard, total), 'Heard back', heard + ' of ' + total + ' got a response'],
-    [pct(interviews, total), 'Reached interviews', interviews + ' of ' + total + (counts.Offer ? ' — incl. ' + plural(counts.Offer, 'offer') : '')],
-  ];
+  const reached = function (kind) { return S.data.jobs.filter(function (j) { return j[kind]; }).length; };
   const weeks = S.data.perWeek.slice(-8);
   const due = S.data.followUpIds.map(jobById).filter(Boolean)
     .sort(function (a, b) { return a.follow_up < b.follow_up ? -1 : 1; });
-  $('#view').innerHTML = '<h2>Stats</h2>' +
-    '<div class="kpis">' + kpis.map(function (k) {
-      return '<div class="kpi"><b>' + k[0] + '</b><span class="l">' + esc(k[1]) + '</span><span class="s">' + esc(k[2]) + '</span></div>';
-    }).join('') + '</div>' +
+  $('#view').innerHTML = '<h2>Stats</h2><p class="muted small lede">' + plural(total, 'job') + ', ' + (counts.Applied + counts.Interviewing) + ' still active. Pick a bar to see its jobs.</p>' +
     '<div class="stats-cards">' +
+    '<section class="card wide-card"><h3>How far applications get</h3><p class="sub">Counts every job that ever got there, even if it was rejected later</p>' +
+    bars([
+      { label: 'Applied', value: total, of: total, see: 'all' },
+      { label: 'Heard back', value: reached('heard'), of: total, see: 'heard' },
+      { label: 'Interviewed', value: reached('interviewed'), of: total, see: 'interviewed' },
+      { label: 'Offer', value: reached('offered'), of: total, see: 'offered' },
+    ]) + '</section>' +
     '<section class="card"><h3>Jobs by status</h3><p class="sub">Where every application stands today</p>' +
     bars(S.data.statuses.map(function (s) {
-      return { label: s, value: counts[s], color: 'var(--s-' + s.toLowerCase() + ')' };
+      return { label: s, value: counts[s], color: 'var(--s-' + s.toLowerCase() + ')', see: 'status:' + s };
     })) + '</section>' +
     '<section class="card"><h3>Applications per week</h3><p class="sub">Week starting' +
     (S.data.perWeek.length > weeks.length ? ' · last ' + weeks.length + ' weeks' : '') + '</p>' +
@@ -874,6 +1616,19 @@ function renderStats() {
           '<span class="overdue small">' + (days ? days + 'd late' : 'today') + '</span></div>';
       }).join('') + '</section>' : '') +
     '</div>';
+}
+
+/** Open the jobs behind a bar, as a list with a filter that can be taken off again. */
+function seeJobs(key) {
+  const names = { heard: 'Heard back', interviewed: 'Interviewed', offered: 'Had an offer' };
+  const at = key.indexOf(':');
+  const kind = at < 0 ? key : key.slice(0, at);
+  const value = key.slice(at + 1);
+  S.search = '';
+  S.mode = 'list';
+  S.filter = new Set(kind === 'status' ? [value] : S.data.statuses);
+  go('jobs', kind === 'week' ? { kind: 'week', week: value, name: 'Week of ' + shortDate(value) }
+    : names[kind] ? { kind: kind, name: names[kind] } : null);
 }
 
 // ---------------------------------------------------------------------------
@@ -953,65 +1708,22 @@ function renderReview() {
   const r = S.data.review;
   $('#view').innerHTML = '<h2>Suggestions</h2>' + syncPanel(r) +
     (r.suggestions.length
-      ? '<p class="muted small">Suggested status changes. Nothing changes until you accept.</p>' +
-        r.suggestions.map(function (x, i) { return suggestionCard(x, i, r.suggestions.length); }).join('')
+      ? '<p class="muted small">Suggested status changes. Nothing changes until you accept.<span class="save-state"></span></p>' + swipeHint(true) +
+        r.suggestions.map(function (x, i) {
+          return swipeRow('s' + x.id, 'data-sug="' + x.id + '"', askSuggestion(x), suggestionCard(x, i, r.suggestions.length));
+        }).join('')
       : '<div class="empty"><b>All caught up</b><br>No suggestions waiting. New ones appear after the next sync.</div>') +
     recentList(r.recent);
+  showSaveState();
   const button = $('#sync-now');
   if (button) button.addEventListener('click', function () { runSync(true); });
 }
 
-/** Accept or dismiss one suggestion, from the Suggestions page, a table row or a phone card. */
-async function resolveSuggestion(id, act, chosenStatus, buttons) {
-  const s = S.data.review.suggestions.filter(function (x) { return x.id === id; })[0];
-  if (!s) return;
-  const before = s.job.status;
-  const company = s.job.company;
-  const flash = function () { if (S.view === 'jobs' || S.view === 'followups') S.flashJob = s.job.id; };
-  buttons.forEach(function (b) { b.disabled = true; });
-  try {
-    if (act === 'dismiss') {
-      await call('dismissSuggestion', id);
-      flash();
-      toast('Dismissed', false, {
-        label: 'Undo',
-        run: async function () {
-          try {
-            await call('reopenSuggestion', id);
-            toast('The suggestion is back.');
-            flash();
-            await reload();
-          } catch (e) { handleError(e); }
-        },
-      });
-    } else {
-      const status = chosenStatus || s.suggested_status;
-      await call('acceptSuggestion', id, status);
-      flash();
-      toast(company + ' → ' + status + (status === 'Offer' ? '. Congratulations.' : ''), false, {
-        label: 'Undo',
-        run: async function () {
-          try {
-            await call('undoSuggestion', id);
-            toast(company + ' is back to ' + before + '. The suggestion is waiting again.');
-            flash();
-            await reload();
-          } catch (e) { handleError(e); }
-        },
-      });
-    }
-    await reload();
-  } catch (e) {
-    buttons.forEach(function (b) { b.disabled = false; });
-    handleError(e);
-  }
-}
-
 function onSuggestionAction(button) {
   const cardEl = button.closest('.suggestion');
-  const act = button.dataset.sact;
-  return resolveSuggestion(Number(cardEl.dataset.sid), act,
-    act === 'accept-as' ? cardEl.querySelector('select').value : null, Array.from(cardEl.querySelectorAll('button')));
+  const sid = Number(cardEl.dataset.sid);
+  if (button.dataset.sact === 'dismiss') return dismissSuggestion(sid);
+  acceptSuggestion(sid, button.dataset.sact === 'accept-as' ? cardEl.querySelector('select').value : null);
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,7 +1762,7 @@ async function submitAdd(data, force) {
   const button = $('#add-form button[type="submit"]');
   button.disabled = true;
   try {
-    const result = await call('addJob', data, force);
+    const result = await queueWrite(function () { return call('addJob', data, force); });
     if (result.duplicates) {
       S.pendingAdd = data;
       $('#add-warning').innerHTML = '<div class="notice warn">You already have ' + result.duplicates.length +
@@ -1448,8 +2160,29 @@ document.addEventListener('keydown', function (e) {
   if (close) close.click();
 });
 
+$('#view').addEventListener('pointerdown', function (e) {
+  if (!S.data) return;
+  if (WIDE.matches) dragStart(e);
+  else swipeStart(e);
+});
 $('#view').addEventListener('click', function (e) {
   const t = e.target;
+  const popButton = t.closest('[data-pop]');
+  if (popButton) return openPop(popButton);
+  const see = t.closest('[data-see]');
+  if (see) return seeJobs(see.dataset.see);
+  if (t.closest('[data-hint]')) return hideHint();
+  const mode = t.closest('[data-mode]');
+  if (mode) {
+    const to = mode.dataset.mode;
+    if (to === S.mode || guardDirty(function () { setMode(to); })) return;
+    return setMode(to);
+  }
+  if (t.closest('[data-only]')) {
+    S.only = null;
+    renderChips();
+    return renderJobList();
+  }
   const toggle = t.closest('[data-menu]');
   if (toggle) {
     const menu = toggle.parentNode.querySelector('.menu');
@@ -1469,15 +2202,15 @@ $('#view').addEventListener('click', function (e) {
   const undoBtn = t.closest('[data-undo]');
   if (undoBtn) {
     undoBtn.disabled = true;
-    return call('undoSuggestion', Number(undoBtn.dataset.undo)).then(function () {
+    return queueWrite(function () { return call('undoSuggestion', Number(undoBtn.dataset.undo)); }).then(function () {
       toast('Back in your suggestions.');
       return reload();
     }).catch(function (e) { undoBtn.disabled = false; handleError(e); });
   }
   const quickSug = t.closest('[data-qs]');
   if (quickSug) {
-    return resolveSuggestion(Number(quickSug.dataset.sid), quickSug.dataset.qs, null,
-      Array.from(quickSug.parentNode.querySelectorAll('button')));
+    const sid = Number(quickSug.dataset.sid);
+    return quickSug.dataset.qs === 'accept' ? acceptSuggestion(sid) : dismissSuggestion(sid);
   }
   const review = t.closest('[data-act="review"]');
   if (review) { e.preventDefault(); return go('review'); }
@@ -1485,6 +2218,7 @@ $('#view').addEventListener('click', function (e) {
   if (jump) return go(jump.dataset.go);
   if (t.closest('[data-clear-filters]')) {
     S.search = '';
+    S.only = null;
     S.filter = new Set(S.data.statuses);
     saveFilter();
     return renderJobs();
@@ -1533,11 +2267,19 @@ $('#view').addEventListener('click', function (e) {
     S.animateOpen = null;
     return;
   }
-  const row = t.closest('table.jobs tbody tr');
+  const row = t.closest('table.jobs tbody tr, .bc');
   if (row) selectJob(Number(row.dataset.id));
 });
+function setMode(mode) {
+  S.mode = mode;
+  S.only = null;
+  S.sel = null;
+  try { localStorage.setItem('jobTracker.mode', mode); } catch (e) { /* ignore */ }
+  renderJobs();
+  window.scrollTo(0, 0);
+}
 $('#view').addEventListener('keydown', function (e) {
-  const row = e.target.closest && e.target.closest('table.jobs tbody tr');
+  const row = e.target.closest && e.target.closest('table.jobs tbody tr, .bc');
   if (row && e.target === row && (e.key === 'Enter' || e.key === ' ')) {
     e.preventDefault();
     selectJob(Number(row.dataset.id));
@@ -1606,7 +2348,21 @@ document.addEventListener('keydown', function (e) {
     go('add');
   }
 });
+// Back in the app after a while (a home-screen app can stay open for days): refresh quietly.
+document.addEventListener('visibilitychange', function () {
+  if (!document.hidden && S.loadedAt && Date.now() - S.loadedAt > 5 * 60000) reload(true);
+});
+window.addEventListener('beforeunload', function (e) {
+  if (!writes.pending) return;
+  e.preventDefault();
+  e.returnValue = '';
+});
+try {
+  S.mode = localStorage.getItem('jobTracker.mode') === 'board' ? 'board' : 'list';
+  S.hintSeen = localStorage.getItem('jobTracker.swipeHint') === '1';
+} catch (e) { /* storage unavailable */ }
 render(true);
+openFromCache();
 reload();
 })();
 </script>

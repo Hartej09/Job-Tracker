@@ -476,9 +476,9 @@ test('onEdit ignores other sheets and the header row; warns on multi-cell status
 
 test('text fields have length limits that name the field and the limit', () => {
   const env = setup();
-  assert.throws(() => env.gas.addJob({ requisition_id: 'R-2', company: 'x'.repeat(201), role: 'Engineer' }, false), /Company is too long \(201 characters; the limit is 200\)/);
-  assert.throws(() => env.gas.addJob({ requisition_id: 'R-3', company: 'Acme', role: 'Engineer', notes: 'n'.repeat(5001) }, false), /Notes is too long/);
-  const ok = add(env, { requisition_id: 'R-4', company: 'x'.repeat(200), notes: 'n'.repeat(5000) });
+  assert.throws(() => env.gas.addJob({ requisition_id: 'R-2', company: 'x'.repeat(2001), role: 'Engineer' }, false), /Company is too long \(2001 characters; the limit is 2000\)/);
+  assert.throws(() => env.gas.addJob({ requisition_id: 'R-3', company: 'Acme', role: 'Engineer', notes: 'n'.repeat(10001) }, false), /Notes is too long/);
+  const ok = add(env, { requisition_id: 'R-4', company: 'x'.repeat(2000), notes: 'n'.repeat(10000) });
   assert.ok(ok.id);
 });
 
@@ -493,4 +493,59 @@ test('portal_url (candidate portal link) saves, updates, exports and is length-l
   assert.throws(() => env.gas.updateJob(job.id, { portal_url: 'https://x.com/' + 'a'.repeat(2000) }), /Candidate portal link is too long/);
   const mapping = env.json(env.gas.suggestMapping_(['Req', 'Candidate Portal Link']));
   assert.equal(mapping.portal_url, 'Candidate Portal Link');
+});
+
+// --- Quick changes: undo and how far a job got ---------------------------------------
+
+test('undoJobUpdate puts a status back and removes the history row it wrote', () => {
+  const env = setup();
+  const job = add(env);
+  const changed = env.json(env.gas.updateJob(job.id, { status: 'Rejected' }, job.updated_at));
+  assert.equal(history(env, job.id).length, 2);
+  const back = env.json(env.gas.undoJobUpdate(job.id, { status: 'Applied' }, changed.updated_at));
+  assert.equal(back.status, 'Applied');
+  assert.ok(back.updated_at > changed.updated_at, 'the version moves on, so other open pages notice');
+  assert.deepEqual(history(env, job.id).map((h) => h.new_status), ['Applied']);
+  assert.equal(jobs(env)[0].heard, false, 'a mis-tap leaves no trace in the stats');
+});
+
+test('undoJobUpdate restores a follow-up date, including to none, without touching history', () => {
+  const env = setup();
+  const job = add(env, { follow_up: '2026-03-04' });
+  const cleared = env.json(env.gas.updateJob(job.id, { follow_up: '' }, job.updated_at));
+  const back = env.json(env.gas.undoJobUpdate(job.id, { follow_up: '2026-03-04' }, cleared.updated_at));
+  assert.equal(back.follow_up, '2026-03-04');
+  assert.equal(env.json(env.gas.undoJobUpdate(job.id, { follow_up: '' }, back.updated_at)).follow_up, null);
+  assert.equal(history(env, job.id).length, 1);
+});
+
+test('undoJobUpdate refuses when the job changed since, or the last change was not that one', () => {
+  const env = setup();
+  const job = add(env);
+  const one = env.json(env.gas.updateJob(job.id, { status: 'Interviewing' }, job.updated_at));
+  const two = env.json(env.gas.updateJob(job.id, { status: 'Offer' }, one.updated_at));
+  assert.throws(() => env.gas.undoJobUpdate(job.id, { status: 'Applied' }, one.updated_at), /CONFLICT/);
+  assert.throws(() => env.gas.undoJobUpdate(job.id, { status: 'Applied' }, two.updated_at), /CONFLICT/);
+  assert.throws(() => env.gas.undoJobUpdate(job.id, { status: 'Nope' }, two.updated_at), /Status must be one of/);
+  assert.equal(jobs(env)[0].status, 'Offer');
+  assert.equal(history(env, job.id).length, 3);
+  assert.equal(env.lock.held, 0);
+});
+
+test('jobs carry how far they ever got, not just where they are now', () => {
+  const env = setup();
+  const far = (id) => { const j = jobs(env).find((x) => x.id === id); return [j.heard, j.interviewed, j.offered]; };
+  const a = add(env, { requisition_id: 'R-1' });
+  const b = add(env, { requisition_id: 'R-2' });
+  const c = add(env, { requisition_id: 'R-3' });
+  const d = add(env, { requisition_id: 'R-4' });
+  env.gas.updateJob(b.id, { status: 'Rejected' });
+  env.gas.updateJob(c.id, { status: 'Interviewing' });
+  env.gas.updateJob(c.id, { status: 'Rejected' });
+  env.gas.updateJob(d.id, { status: 'Offer' });
+  env.gas.updateJob(d.id, { status: 'Withdrawn' });
+  assert.deepEqual(far(a.id), [false, false, false]);
+  assert.deepEqual(far(b.id), [true, false, false]);
+  assert.deepEqual(far(c.id), [true, true, false]);
+  assert.deepEqual(far(d.id), [true, true, true]);
 });

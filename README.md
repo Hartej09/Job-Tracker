@@ -77,21 +77,34 @@ code — handy for trying changes before publishing them.)
 
 ## Using it
 
-- **Jobs** — cards for each job, filter by status, search company/role/requisition
-  ID/notes. **Update** a card to change status, follow-up date, notes or any other
-  field; **History** shows every status change. A blue edge and a *Suggested: …* tag
-  mean a suggestion is waiting in Review. **Import** and **Export** (CSV) are at the top.
+Changes show at once and save in the background ("Saving…", then "Saved", next to the
+job count). If a save fails, the job goes back the way it was and you can try again.
+Quick changes offer **Undo** for a few seconds.
+
+- **Jobs** — cards on a phone, a table on a computer. Filter by status, search
+  company/role/requisition ID/notes. Open a job to change any field or see its history.
+  **Import** and **Export** (CSV) are at the top.
+  - **Quick changes:** tap a job's status or follow-up date (the ones with small arrows)
+    to change it without opening the job. If an email suggestion is waiting on that job,
+    picking a status answers it, like **Accept as**.
+  - **Swipe (phone):** right is yes, left is not now. On a suggestion that means accept
+    or dismiss; on a follow-up that is due, right marks it done and left moves it to a
+    week from today. The buttons do the same.
+  - **Board (computer):** switch between **List** and **Board** at the top. Drag a card to
+    another status, or use the arrows on the card. Each column scrolls on its own.
 - **Add** — requisition ID, company and role are required. If you already have a job
   with the same company + requisition ID (ignoring case), you're warned first and can
   **Add anyway**.
 - **Follow-ups** — jobs whose follow-up date is today or earlier and that aren't
   Rejected, Withdrawn or an Offer. The badge shows how many.
-- **Review** — suggested status changes, with the badge showing how many are waiting.
+- **Suggestions** — suggested status changes, with the badge showing how many are waiting.
   Each shows the job, its current → suggested status, and either the email (subject,
   sender, date, snippet, and what it was matched by) or "No activity for N days".
   **Accept**, **Dismiss**, or pick a different status and **Accept as**. Also shows when
   Gmail was last synced, any sync problem, and a **Sync now** button.
-- **Stats** — jobs by status and applications per week (weeks start Monday).
+- **Stats** — how far applications get (counting every job that ever got there, even if
+  it was rejected later), jobs by status, and applications per week (weeks start Monday).
+  Pick any bar to see the jobs behind it.
 - **Import** (from Jobs) — upload a CSV. The page has a *How to import* guide, the
   required and optional columns, and a blank template. Columns are matched
   automatically; fix any match with the dropdowns. Rows with a missing requisition
@@ -168,6 +181,8 @@ The `Jobs` tab is a normal spreadsheet, so you can also edit there:
   as a formula. Dates are `YYYY-MM-DD`; timestamps are UTC.
 - Every status change — typed, imported or accepted from a suggestion — goes through
   one function that writes the job and its history row together.
+- The app also keeps a copy of the last data it showed in the browser you use it in, so
+  it opens at once while the latest loads. Clearing that browser's site data removes it.
 - Each save checks the job hasn't changed since you opened it (e.g. on another device);
   if it has, nothing is overwritten and the latest version is shown.
 - Backups: **File → Download** or **File → Make a copy**; Google also keeps **File →

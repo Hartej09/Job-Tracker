@@ -567,3 +567,42 @@ test('recently resolved lists accepted and dismissed suggestions, and drops what
   env.gas.updateJob(a.id, { status: 'Offer' });
   assert.ok(!review(env).recent.some((r) => r.job.company === 'Acme'), 'not listed once the job changed after the accept');
 });
+
+test('accepting and undoing a suggestion return the saved job, so the page need not reload', () => {
+  const env = synced();
+  const job = add(env);
+  env.gmail.add({ from: 'jobs@acme.com', subject: 'R-10001', body: 'Unfortunately not this time.' });
+  sync(env);
+  const s = review(env).suggestions[0];
+  const accepted = env.json(env.gas.acceptSuggestion(s.id));
+  assert.deepEqual([accepted.id, accepted.status], [job.id, 'Rejected']);
+  const undone = env.json(env.gas.undoSuggestion(s.id));
+  assert.deepEqual([undone.id, undone.status], [job.id, 'Applied']);
+  assert.equal(undone.updated_at, jobById(env, job.id).updated_at);
+});
+
+test('undoing a status change brings back the quiet suggestion it cleared, but not one dismissed by hand', () => {
+  const env = synced();
+  const ghost = (id) => allSuggestions(env).find((s) => s.kind === 'inactivity' && s.job_id === id);
+  // Jobs that went quiet 40 days ago.
+  const quiet = (overrides) => {
+    const job = add(env, overrides);
+    const sheet = env.ss.getSheetByName('StatusHistory');
+    sheet.dump().forEach((row, i) => {
+      if (Number(row[1]) === job.id) sheet.getRange(i + 2, 5).setValue(new Date(Date.now() - 40 * 86400000).toISOString());
+    });
+    return job;
+  };
+  const a = quiet({ requisition_id: 'A-11111' });
+  const b = quiet({ requisition_id: 'B-22222', company: 'Globex' });
+  assert.equal(review(env).suggestions.length, 2);
+  env.gas.dismissSuggestion(ghost(b.id).id);
+  for (const job of [a, b]) {
+    const changed = env.json(env.gas.updateJob(job.id, { status: 'Interviewing' }));
+    env.gas.getAppData(); // runs the quiet check, which clears the suggestion
+    env.gas.undoJobUpdate(job.id, { status: 'Applied' }, changed.updated_at);
+  }
+  assert.equal(ghost(a.id).state, 'pending');
+  assert.equal(ghost(b.id).state, 'dismissed');
+  assert.deepEqual(review(env).suggestions.map((s) => s.job.id), [a.id]);
+});

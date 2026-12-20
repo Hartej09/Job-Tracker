@@ -393,6 +393,12 @@ function findJob_(jobs, id) {
   return job;
 }
 
+function checkVersion_(job, expectedUpdatedAt) {
+  if (expectedUpdatedAt && job.updated_at !== expectedUpdatedAt) {
+    throw new Error(CONFLICT + job.company + ' — ' + job.role + ' was changed elsewhere');
+  }
+}
+
 /**
  * The single path for changing a job, including its status. A status change
  * writes the job and a status_history row together; if the history write fails
@@ -407,9 +413,7 @@ function updateJob_(id, changes, expectedUpdatedAt, source) {
   delete clean.status;
 
   const job = findJob_(readJobs_(), id);
-  if (expectedUpdatedAt && job.updated_at !== expectedUpdatedAt) {
-    throw new Error(CONFLICT + job.company + ' — ' + job.role + ' was changed elsewhere');
-  }
+  checkVersion_(job, expectedUpdatedAt);
   const before = Object.assign({}, job);
   let fieldsChanged = false;
   Object.keys(clean).forEach(function (f) {
@@ -454,6 +458,23 @@ function sortJobs_(jobs) {
     if (a.date_applied !== b.date_applied) return a.date_applied < b.date_applied ? 1 : -1;
     return b.id - a.id;
   });
+}
+
+/**
+ * {jobId: {heard, interviewed, offered}}: how far each job ever got, from its status
+ * history, so a job rejected after an interview still counts as interviewed.
+ */
+function reachedByJob_(jobs, history) {
+  const out = {};
+  function note(id, status) {
+    const r = out[id] || (out[id] = { heard: false, interviewed: false, offered: false });
+    if (status === 'Interviewing' || status === 'Offer') r.interviewed = true;
+    if (status === 'Offer') r.offered = true;
+    if (r.interviewed || status === 'Rejected') r.heard = true;
+  }
+  jobs.forEach(function (j) { note(j.id, j.status); });
+  history.forEach(function (h) { note(h.job_id, h.new_status); });
+  return out;
 }
 
 function followUpsDue_(jobs, today) {
@@ -513,10 +534,11 @@ function getAppData() {
   const jobs = sortJobs_(readJobs_());
   const today = today_();
   const review = reviewData_();
+  const reached = reachedByJob_(jobs, readHistory_());
   return {
     review: review,
     pendingJobIds: review.suggestions.map(function (s) { return s.job.id; }),
-    jobs: jobs.map(publicJob_),
+    jobs: jobs.map(function (j) { return Object.assign(publicJob_(j), reached[j.id]); }),
     followUpIds: followUpsDue_(jobs, today).map(function (j) { return j.id; }),
     counts: countByStatus_(jobs),
     perWeek: applicationsPerWeek_(jobs),
@@ -553,7 +575,44 @@ function updateJob(id, changes, expectedUpdatedAt) {
   });
 }
 
-/** Delete a job and its status history. */
+/**
+ * Undo a change made with updateJob: put the `previous` values back. Undoing a status
+ * change also removes the history row it wrote, so a mis-tap leaves no trace in the
+ * stats or the quiet-days clock, and brings back a "gone quiet" suggestion that the
+ * change had cleared. Refuses if the job was changed again since.
+ */
+function undoJobUpdate(id, previous, expectedUpdatedAt) {
+  migrate_();
+  return withLock_(function () {
+    const result = normalizeFields_(previous);
+    if (result.problems.length) throw validationError_(result.problems);
+    const job = findJob_(readJobs_(), id);
+    checkVersion_(job, expectedUpdatedAt);
+    const before = Object.assign({}, job);
+    let last = null;
+    if (result.clean.status && result.clean.status !== job.status) {
+      last = readHistory_().filter(function (h) { return h.job_id === job.id; })
+        .reduce(function (a, b) { return !a || b.id > a.id ? b : a; }, null);
+      if (!last || last.source !== 'manual' || last.old_status !== result.clean.status || last.new_status !== job.status) {
+        throw new Error(CONFLICT + job.company + ' — ' + job.role + ' was changed elsewhere');
+      }
+    }
+    Object.assign(job, result.clean);
+    job.updated_at = nextTimestamp_(job.updated_at);
+    writeJobRow_(job);
+    if (last) {
+      try {
+        sheet_(SHEET_HISTORY).deleteRow(last._row);
+      } catch (e) {
+        writeJobRow_(before);
+        throw e;
+      }
+      restoreGhost_(job, last.changed_at);
+    }
+    return publicJob_(job);
+  });
+}
+
 /** Delete a job and its status history and suggestions. */
 function deleteJob(id) {
   migrate_(); // in case an old page writes before the sheet was upgraded
